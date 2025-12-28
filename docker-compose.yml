@@ -1,0 +1,14 @@
+services:
+  deepface:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "8000:8000"
+    networks:
+      - shared_network
+
+networks:
+  shared_network:
+    name: myapp_network
+    driver: bridge
