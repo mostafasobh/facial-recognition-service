@@ -7,6 +7,15 @@ services:
       - "8000:8000"
     networks:
       - shared_network
+    volumes:
+      # ArcFace + RetinaFace weights, ~255MB, downloaded on first use. Without
+      # a volume they live in the container's writable layer, so every rebuild
+      # threw them away and the next search had to re-download them from
+      # GitHub before it could answer.
+      - deepface_weights:/root/.deepface
+
+volumes:
+  deepface_weights:
 
 networks:
   shared_network:

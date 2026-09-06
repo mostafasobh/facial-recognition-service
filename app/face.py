@@ -1,113 +1,103 @@
 from deepface import DeepFace
-from PIL import Image
 import tempfile
 import os
-import io
 
 MODEL_NAME = "ArcFace"
 
-def extract_embedding(image_bytes: bytes, align: bool = True) -> list:
+
+class NoFaceDetected(Exception):
+    """The image contains nothing the detector recognises as a face."""
+
+
+class MultipleFacesDetected(Exception):
+    """More than one face, and the caller did not say which one it wants.
+
+    Carries the detected boxes so the caller can ask the user to pick one.
     """
-    Receives raw image bytes
-    Returns face embedding as a Python list
-    
-    Args:
-        image_bytes: Raw image bytes
-        align: Whether to align face before embedding (recommended: True)
-    
-    Returns:
-        Face embedding as a list of floats
-        
-    Raises:
-        ValueError: If no face is detected or multiple faces found
-    """
-    
+
+    def __init__(self, faces):
+        self.faces = faces
+        super().__init__("Multiple faces detected (%d)." % len(faces))
+
+
+def _represent(image_bytes: bytes, align: bool = True) -> list:
+    """Every face in the image, with its embedding and box."""
     # Write image to temp file (DeepFace expects a path)
     with tempfile.NamedTemporaryFile(delete=False, suffix=".jpg") as tmp:
         tmp.write(image_bytes)
         tmp_path = tmp.name
 
     try:
-        # CRITICAL: Use better detector backend for accuracy
-        # retinaface > mtcnn > opencv for accuracy
-        # opencv is fastest but least accurate
-        rep = DeepFace.represent(
+        # retinaface > mtcnn > opencv for accuracy. enforce_detection stays on:
+        # an embedding of something that is not a face would silently poison
+        # the search.
+        return DeepFace.represent(
             img_path=tmp_path,
             model_name=MODEL_NAME,
-            enforce_detection=True,  # IMPORTANT: Should be True for production
-            detector_backend="retinaface",  # Much better than opencv
-            align=align,  # Face alignment improves accuracy significantly
-            normalization="ArcFace"  # Use model-specific normalization
+            enforce_detection=True,
+            detector_backend="retinaface",
+            align=align,
+            normalization="ArcFace",
         )
-
-        # Check if multiple faces detected
-        if len(rep) > 1:
-            raise ValueError(f"Multiple faces detected ({len(rep)}). Please provide image with single face.")
-        
-        if len(rep) == 0:
-            raise ValueError("No face detected in image.")
-
-        embedding = rep[0]["embedding"]
-
-        # DeepFace ArcFace already returns L2-normalized embeddings
-        # Return as-is to avoid double normalization (Rails will normalize once)
-        return embedding
-
     finally:
         if os.path.exists(tmp_path):
             os.remove(tmp_path)
 
 
-def extract_embedding_robust(image_bytes: bytes) -> dict:
-    """
-    Robust version that tries multiple detector backends
-    Returns embedding along with detection confidence
-    """
-    
-    # Try detectors in order of accuracy
-    detectors = ["retinaface", "mtcnn", "ssd", "opencv"]
-    
-    with tempfile.NamedTemporaryFile(delete=False, suffix=".jpg") as tmp:
-        tmp.write(image_bytes)
-        tmp_path = tmp.name
+def _box(rep) -> dict:
+    area = rep.get("facial_area", {}) or {}
+    return {
+        "x": int(area.get("x", 0)),
+        "y": int(area.get("y", 0)),
+        "w": int(area.get("w", 0)),
+        "h": int(area.get("h", 0)),
+        "confidence": float(rep.get("face_confidence", 0) or 0),
+    }
 
+
+def _closest(reps, chosen: dict):
+    """The detected face whose centre is nearest the one the caller picked.
+
+    The caller sends back a box from a previous detection rather than an index,
+    so a change in detector ordering between the two calls cannot quietly
+    return a different person - which here would mean phoning the wrong family.
+    """
+    target_cx = chosen["x"] + chosen["w"] / 2.0
+    target_cy = chosen["y"] + chosen["h"] / 2.0
+
+    def distance(rep):
+        box = _box(rep)
+        cx = box["x"] + box["w"] / 2.0
+        cy = box["y"] + box["h"] / 2.0
+        return (cx - target_cx) ** 2 + (cy - target_cy) ** 2
+
+    return min(reps, key=distance)
+
+
+def extract_embedding(image_bytes: bytes, chosen_face: dict = None,
+                      align: bool = True) -> list:
+    """Face embedding for the image, as a list of floats.
+
+    With several faces present the caller must say which one it means, by
+    passing back one of the boxes from a previous MultipleFacesDetected.
+
+    Raises:
+        NoFaceDetected: nothing detectable in the image.
+        MultipleFacesDetected: several faces and no choice given.
+    """
     try:
-        last_error = None
-        
-        for detector in detectors:
-            try:
-                rep = DeepFace.represent(
-                    img_path=tmp_path,
-                    model_name=MODEL_NAME,
-                    enforce_detection=True,
-                    detector_backend=detector,
-                    align=True,
-                    normalization="ArcFace"
-                )
-                
-                if len(rep) == 1:
-                    embedding = rep[0]["embedding"]
-                    face_region = rep[0].get("facial_area", {})
+        reps = _represent(image_bytes, align=align)
+    except ValueError as exc:
+        # DeepFace raises ValueError when enforce_detection finds nothing.
+        raise NoFaceDetected(str(exc))
 
-                    # DeepFace ArcFace already returns L2-normalized embeddings
-                    # Return as-is to avoid double normalization (Rails will normalize once)
+    if not reps:
+        raise NoFaceDetected("No face detected in image.")
 
-                    return {
-                        "embedding": embedding,
-                        "detector_used": detector,
-                        "face_region": face_region,
-                        "confidence": face_region.get("confidence", None)
-                    }
-                elif len(rep) > 1:
-                    raise ValueError(f"Multiple faces detected: {len(rep)}")
-                    
-            except Exception as e:
-                last_error = e
-                continue
-        
-        # If all detectors failed
-        raise ValueError(f"Could not detect face with any detector. Last error: {last_error}")
-        
-    finally:
-        if os.path.exists(tmp_path):
-            os.remove(tmp_path)
+    if len(reps) == 1:
+        return reps[0]["embedding"]
+
+    if chosen_face is None:
+        raise MultipleFacesDetected([_box(rep) for rep in reps])
+
+    return _closest(reps, chosen_face)["embedding"]
