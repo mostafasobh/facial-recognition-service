@@ -7,8 +7,11 @@ services:
     # LAZ container restarts itself, so a reboot took face search offline
     # while the rest of the site looked healthy.
     restart: unless-stopped
-    ports:
-      - "8000:8000"
+    # No published port: Rails reaches this over the shared Docker network as
+    # http://deepface:8000. Publishing it put an unauthenticated face-embedding
+    # service on the public internet, where scanners were probing it daily.
+    expose:
+      - "8000"
     networks:
       - shared_network
     volumes:
