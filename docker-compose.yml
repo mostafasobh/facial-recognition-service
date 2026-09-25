@@ -3,6 +3,10 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+    # Without this the service does not survive a host reboot: every other
+    # LAZ container restarts itself, so a reboot took face search offline
+    # while the rest of the site looked healthy.
+    restart: unless-stopped
     ports:
       - "8000:8000"
     networks:
